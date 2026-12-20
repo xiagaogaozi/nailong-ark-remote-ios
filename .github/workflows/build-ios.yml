@@ -1,0 +1,145 @@
+name: Build iOS IPA & Update Feather Source
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'feather-source.json'
+      - 'README.md'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. v1.4.8)'
+        required: false
+        default: 'v1.4.8'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build iOS IPA & Publish Feather Source
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine version metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          else
+            TAG="v1.4.8"
+          fi
+          VERSION="${TAG#v}"
+          BUILD_NUM=$(echo "$VERSION" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
+          IPA_NAME="ArkRemote-v${VERSION}-ios.ipa"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG}, version=${VERSION}, build=${BUILD_NUM}, ipa_name=${IPA_NAME}"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build Release ArkRemote.app (Unsigned)
+        run: |
+          xcodebuild \
+            -project ArkRemote.xcodeproj \
+            -scheme ArkRemote \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            clean build
+
+      - name: Verify embedded WebAssets & package IPA
+        id: pkg
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/ArkRemote.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: ArkRemote.app not found at $APP_PATH"
+            exit 1
+          fi
+          if [ ! -f "$APP_PATH/WebAssets/index.html" ]; then
+            echo "Error: Embedded WebAssets/index.html missing inside ArkRemote.app"
+            ls -la "$APP_PATH"
+            exit 1
+          fi
+
+          rm -rf build-ipa
+          mkdir -p build-ipa/Payload
+          cp -R "$APP_PATH" build-ipa/Payload/ArkRemote.app
+          rm -rf build-ipa/Payload/ArkRemote.app/_CodeSignature
+          codesign --force --deep --sign - build-ipa/Payload/ArkRemote.app || true
+
+          cd build-ipa
+          ditto -c -k --sequesterRsrc --keepParent Payload "${{ steps.meta.outputs.ipa_name }}"
+          IPA_SIZE=$(stat -f%z "${{ steps.meta.outputs.ipa_name }}")
+          echo "ipa_size=${IPA_SIZE}" >> "$GITHUB_OUTPUT"
+          ls -lh "${{ steps.meta.outputs.ipa_name }}"
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.ipa_name }}
+          path: build-ipa/${{ steps.meta.outputs.ipa_name }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: 方舟 Remote iOS ${{ steps.meta.outputs.tag }}
+          body: |
+            奶龙方舟远程控制 iOS 客户端 `${{ steps.meta.outputs.tag }}`（对齐 Android v1.4.8）。
+
+            ### Feather 软件源链接
+            ```
+            https://raw.githubusercontent.com/${{ github.repository }}/main/feather-source.json
+            ```
+          files: build-ipa/${{ steps.meta.outputs.ipa_name }}
+
+      - name: Update & push Feather source JSON
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: |
+          git checkout main
+          git pull --rebase origin main
+          python3 scripts/update_feather_source.py \
+            --output feather-source.json \
+            --repo "${{ github.repository }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --build "${{ steps.meta.outputs.build }}" \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --ipa-name "${{ steps.meta.outputs.ipa_name }}" \
+            --ipa-size "${{ steps.pkg.outputs.ipa_size }}" \
+            --notes "奶龙方舟 iOS 远程控制端 ${{ steps.meta.outputs.tag }}（对齐 Android v1.4.8：原生扫码、自签名证书指纹固定、局域网/隧道连接、完整移动工作台与本地通知）。"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet feather-source.json; then
+            git add feather-source.json
+            git commit -m "chore: update feather-source.json for ${{ steps.meta.outputs.tag }}"
+            git push origin main
+          fi

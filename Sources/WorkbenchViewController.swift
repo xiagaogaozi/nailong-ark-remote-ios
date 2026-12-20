@@ -1,0 +1,776 @@
+import Foundation
+import UIKit
+import WebKit
+
+final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+    private let localServer = LocalAssetServer()
+    private let socketManager = PinnedWebSocketManager()
+
+    private var webView: WKWebView!
+    private var userContentController: WKUserContentController!
+
+    private var isLightBars = false
+    private var isForeground = true
+    private var currentImeBottom: CGFloat = 0
+
+    private var trustedHost: String = ""
+    private var trustedPin: String = ""
+    private var connectedHostName: String = ""
+    private var inRemoteWorkbench = false
+
+    private var eventListeners: [String: Set<String>] = [:]
+    private var pendingConversationTapId: String?
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        isLightBars ? .darkContent : .lightContent
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        applyThemeBackground()
+        setupWebView()
+        setupBindings()
+        observeKeyboard()
+        startLocalServerAndLoadPicker(query: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        socketManager.disconnectAll()
+        localServer.stop()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        pushSafeAreaToWebView()
+    }
+
+    func handleEnterForeground() {
+        isForeground = true
+        localServer.ensureRunning { [weak self] url in
+            guard let self = self else { return }
+            if !self.inRemoteWorkbench, self.webView.url == nil, let url = url {
+                self.webView.load(URLRequest(url: url))
+            }
+        }
+        pushSafeAreaToWebView()
+    }
+
+    func handleEnterBackground() {
+        isForeground = false
+    }
+
+    // MARK: - Setup
+
+    private func setupWebView() {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let controller = WKUserContentController()
+        controller.add(WeakScriptMessageHandler(delegate: self), name: "bridge")
+        controller.add(WeakScriptMessageHandler(delegate: self), name: "mobileHost")
+        self.userContentController = controller
+        config.userContentController = controller
+
+        installBridgeUserScripts()
+
+        let wv = WKWebView(frame: view.bounds, configuration: config)
+        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+        wv.scrollView.backgroundColor = .clear
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.allowsBackForwardNavigationGestures = true
+        if #available(iOS 16.4, *) {
+            wv.isInspectable = false
+        }
+
+        view.addSubview(wv)
+        self.webView = wv
+    }
+
+    private func setupBindings() {
+        socketManager.isAppForeground = { [weak self] in
+            self?.isForeground ?? true
+        }
+
+        socketManager.onEvent = { [weak self] event in
+            guard let self = self else { return }
+            var payload: [String: Any] = [
+                "id": event.id,
+                "type": event.type
+            ]
+            if let text = event.text {
+                payload["text"] = text
+            }
+            self.emitPluginEvent(eventName: "socket", data: payload)
+        }
+
+        NotificationHelper.shared.onConversationTapped = { [weak self] conversationId in
+            self?.dispatchNotificationTap(conversationId: conversationId)
+        }
+
+        AppUpdater.shared.onStateChanged = { [weak self] state in
+            self?.pushUpdaterStateToWebView(state)
+        }
+    }
+
+    private func observeKeyboard() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardFrame(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardHide(_:)),
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleKeyboardFrame(_ note: Notification) {
+        guard let info = note.userInfo,
+              let endFrame = (info[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else {
+            return
+        }
+        let converted = view.convert(endFrame, from: nil)
+        let overlap = max(0, view.bounds.maxY - converted.minY)
+        let safeBottom = view.safeAreaInsets.bottom
+        currentImeBottom = max(0, overlap - safeBottom)
+        pushSafeAreaToWebView()
+    }
+
+    @objc private func handleKeyboardHide(_ note: Notification) {
+        currentImeBottom = 0
+        pushSafeAreaToWebView()
+    }
+
+    private func startLocalServerAndLoadPicker(query: String?) {
+        localServer.start { [weak self] baseURL in
+            guard let self = self, let baseURL = baseURL else { return }
+            var targetURL = baseURL
+            if let query = query, !query.isEmpty,
+               var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
+                comps.query = query
+                if let built = comps.url {
+                    targetURL = built
+                }
+            }
+            self.webView.load(URLRequest(url: targetURL))
+        }
+    }
+
+    // MARK: - Bridge Script Injection
+
+    private func installBridgeUserScripts() {
+        userContentController.removeAllUserScripts()
+
+        let hostNameJson = jsonStringLiteral(connectedHostName)
+        let updateStateJson = AppUpdater.shared.getStateJsonString()
+        let topInset = String(format: "%.1f", view.safeAreaInsets.top)
+        let bottomInset = String(format: "%.1f", view.safeAreaInsets.bottom)
+        let imeInset = String(format: "%.1f", currentImeBottom)
+
+        let scriptSource = """
+        (function() {
+          window.__nailongHostName = \(hostNameJson);
+          window.__nailongMobileUpdaterState = \(updateStateJson);
+
+          var safeStyle = function() {
+            if (!document.documentElement) return;
+            var r = document.documentElement.style;
+            r.setProperty('--nl-safe-top', '\(topInset)px');
+            r.setProperty('--nl-safe-bottom', '\(bottomInset)px');
+            r.setProperty('--nl-ime-bottom', '\(imeInset)px');
+          };
+          safeStyle();
+          document.addEventListener('DOMContentLoaded', safeStyle);
+
+          if (!window.Capacitor) {
+            window.Capacitor = {};
+          }
+
+          var cap = window.Capacitor;
+          var seq = 0;
+          var callbacks = Object.create(null);
+
+          cap.PluginHeaders = [
+            {
+              name: 'ArkRemote',
+              methods: [
+                { name: 'readHosts', rtype: 'promise' },
+                { name: 'writeHosts', rtype: 'promise' },
+                { name: 'scan', rtype: 'promise' },
+                { name: 'setSystemBars', rtype: 'promise' },
+                { name: 'openWorkbench', rtype: 'promise' },
+                { name: 'requestNotificationPermission', rtype: 'promise' },
+                { name: 'setNotificationsEnabled', rtype: 'promise' },
+                { name: 'connect', rtype: 'promise' },
+                { name: 'send', rtype: 'promise' },
+                { name: 'close', rtype: 'promise' },
+                { name: 'showNotification', rtype: 'promise' },
+                { name: 'getUpdateState', rtype: 'promise' },
+                { name: 'checkForUpdate', rtype: 'promise' },
+                { name: 'downloadAndInstallUpdate', rtype: 'promise' },
+                { name: 'removeListener', rtype: 'promise' },
+                { name: 'addListener', rtype: 'callback' }
+              ]
+            }
+          ];
+
+          cap.nativePromise = function(pluginName, methodName, options) {
+            return new Promise(function(resolve, reject) {
+              var id = String(++seq);
+              callbacks[id] = { resolve: resolve, reject: reject, keepAlive: false };
+              window.webkit.messageHandlers.bridge.postMessage({
+                callbackId: id,
+                pluginId: pluginName,
+                methodName: methodName,
+                options: options || {}
+              });
+            });
+          };
+
+          cap.nativeCallback = function(pluginName, methodName, options, callback) {
+            var id = String(++seq);
+            callbacks[id] = { callback: callback, keepAlive: true };
+            window.webkit.messageHandlers.bridge.postMessage({
+              callbackId: id,
+              pluginId: pluginName,
+              methodName: methodName,
+              options: options || {}
+            });
+            return id;
+          };
+
+          cap.fromNative = function(msg) {
+            if (!msg || !msg.callbackId) return;
+            var entry = callbacks[msg.callbackId];
+            if (!entry) return;
+            if (entry.keepAlive) {
+              if (typeof entry.callback === 'function' && msg.data !== undefined) {
+                try { entry.callback(msg.data); } catch (e) {}
+              }
+              if (msg.save === false) {
+                delete callbacks[msg.callbackId];
+              }
+              return;
+            }
+            delete callbacks[msg.callbackId];
+            if (msg.success) {
+              entry.resolve(msg.data !== undefined ? msg.data : {});
+            } else {
+              var errMsg = (msg.error && msg.error.message) ? msg.error.message : 'FAILED';
+              entry.reject(new Error(errMsg));
+            }
+          };
+
+          window.nailongMobileHost = {
+            isAndroidApp: function() { return true; },
+            isIOSApp: function() { return true; },
+            getHostName: function() { return window.__nailongHostName || ''; },
+            getUpdateState: function() {
+              try { return JSON.stringify(window.__nailongMobileUpdaterState || {}); }
+              catch (e) { return '{}'; }
+            },
+            setSystemBars: function(light) {
+              try { window.webkit.messageHandlers.mobileHost.postMessage({ action: 'setSystemBars', light: !!light }); } catch (e) {}
+            },
+            switchHost: function() {
+              try { window.webkit.messageHandlers.mobileHost.postMessage({ action: 'switchHost' }); } catch (e) {}
+            },
+            disconnectAndPick: function() {
+              try { window.webkit.messageHandlers.mobileHost.postMessage({ action: 'disconnectAndPick' }); } catch (e) {}
+            },
+            showNotification: function(title, body, conversationId) {
+              try {
+                window.webkit.messageHandlers.mobileHost.postMessage({
+                  action: 'showNotification',
+                  title: String(title || ''),
+                  body: String(body || ''),
+                  conversationId: String(conversationId || '')
+                });
+              } catch (e) {}
+            },
+            checkForUpdate: function(silent) {
+              try { window.webkit.messageHandlers.mobileHost.postMessage({ action: 'checkForUpdate', silent: !!silent }); } catch (e) {}
+            },
+            downloadAndInstallUpdate: function() {
+              try { window.webkit.messageHandlers.mobileHost.postMessage({ action: 'downloadAndInstallUpdate' }); } catch (e) {}
+            }
+          };
+        })();
+        """
+
+        let userScript = WKUserScript(source: scriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        userContentController.addUserScript(userScript)
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any] else { return }
+
+        if message.name == "mobileHost" {
+            handleMobileHostAction(body)
+            return
+        }
+
+        if message.name == "bridge" {
+            handleCapacitorCall(body)
+        }
+    }
+
+    private func handleMobileHostAction(_ body: [String: Any]) {
+        guard let action = body["action"] as? String else { return }
+        switch action {
+        case "setSystemBars":
+            let light = (body["light"] as? Bool) ?? false
+            setSystemBars(light: light)
+        case "switchHost":
+            returnToHostPicker(disconnect: false)
+        case "disconnectAndPick":
+            returnToHostPicker(disconnect: true)
+        case "showNotification":
+            let title = (body["title"] as? String) ?? "奶龙方舟"
+            let text = (body["body"] as? String) ?? ""
+            let cid = (body["conversationId"] as? String) ?? ""
+            NotificationHelper.shared.showAlert(title: title, body: text, conversationId: cid)
+        case "checkForUpdate":
+            let silent = (body["silent"] as? Bool) ?? false
+            AppUpdater.shared.checkForUpdate(silent: silent)
+        case "downloadAndInstallUpdate":
+            AppUpdater.shared.openUpdatePage()
+        default:
+            break
+        }
+    }
+
+    private func handleCapacitorCall(_ body: [String: Any]) {
+        guard let callbackId = body["callbackId"] as? String,
+              let methodName = body["methodName"] as? String else {
+            return
+        }
+        let options = (body["options"] as? [String: Any]) ?? [:]
+
+        switch methodName {
+        case "readHosts":
+            let json = HostVault.shared.read()
+            if let json = json {
+                resolveBridge(callbackId: callbackId, data: ["json": json])
+            } else {
+                resolveBridge(callbackId: callbackId, data: ["json": NSNull()])
+            }
+
+        case "writeHosts":
+            guard let json = options["json"] as? String else {
+                rejectBridge(callbackId: callbackId, message: "Missing json")
+                return
+            }
+            do {
+                try HostVault.shared.write(json)
+                resolveBridge(callbackId: callbackId, data: [:])
+            } catch {
+                rejectBridge(callbackId: callbackId, message: "Could not persist hosts")
+            }
+
+        case "scan":
+            presentQrScanner { [weak self] url in
+                guard let self = self else { return }
+                if let url = url, !url.isEmpty {
+                    self.resolveBridge(callbackId: callbackId, data: ["url": url])
+                } else {
+                    self.rejectBridge(callbackId: callbackId, message: "CANCELLED")
+                }
+            }
+
+        case "setSystemBars":
+            let light = (options["light"] as? Bool) ?? false
+            setSystemBars(light: light)
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        case "openWorkbench":
+            guard let urlString = options["url"] as? String,
+                  let targetURL = URL(string: urlString),
+                  let host = targetURL.host, !host.isEmpty else {
+                rejectBridge(callbackId: callbackId, message: "INVALID")
+                return
+            }
+            let pin = (options["pin"] as? String) ?? ""
+            let hostName = (options["hostName"] as? String) ?? host
+            openRemoteWorkbench(url: targetURL, pin: pin, hostName: hostName)
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        case "requestNotificationPermission":
+            NotificationHelper.shared.requestPermission { [weak self] granted in
+                self?.resolveBridge(callbackId: callbackId, data: ["granted": granted])
+            }
+
+        case "setNotificationsEnabled":
+            let enabled = (options["enabled"] as? Bool) ?? true
+            let hostLabel = (options["hostLabel"] as? String) ?? ""
+            NotificationHelper.shared.notificationsEnabled = enabled
+            if !hostLabel.isEmpty {
+                NotificationHelper.shared.activeHostLabel = hostLabel
+            }
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        case "connect":
+            guard let id = options["id"] as? String, !id.isEmpty,
+                  let urlStr = options["url"] as? String,
+                  let url = URL(string: urlStr) else {
+                rejectBridge(callbackId: callbackId, message: "INVALID")
+                return
+            }
+            let pin = (options["pin"] as? String) ?? ""
+            if !pin.isEmpty && !CertificatePinning.isValidPinFormat(pin.lowercased()) {
+                rejectBridge(callbackId: callbackId, message: "PIN")
+                return
+            }
+            socketManager.connect(id: id, url: url, pin: pin)
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        case "send":
+            guard let id = options["id"] as? String,
+                  let text = options["text"] as? String else {
+                rejectBridge(callbackId: callbackId, message: "INVALID")
+                return
+            }
+            if socketManager.send(id: id, text: text) {
+                resolveBridge(callbackId: callbackId, data: [:])
+            } else {
+                rejectBridge(callbackId: callbackId, message: "OFFLINE")
+            }
+
+        case "close":
+            if let id = options["id"] as? String {
+                socketManager.close(id: id, silent: true)
+            }
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        case "addListener":
+            let eventName = (options["eventName"] as? String) ?? ""
+            if !eventName.isEmpty {
+                var set = eventListeners[eventName] ?? []
+                set.insert(callbackId)
+                eventListeners[eventName] = set
+                if eventName == "notificationTap", let pending = pendingConversationTapId {
+                    pendingConversationTapId = nil
+                    emitPluginEvent(eventName: "notificationTap", data: ["conversationId": pending])
+                }
+            }
+
+        case "removeListener":
+            let eventName = (options["eventName"] as? String) ?? ""
+            let targetCallbackId = (options["callbackId"] as? String) ?? ""
+            if !eventName.isEmpty, !targetCallbackId.isEmpty {
+                eventListeners[eventName]?.remove(targetCallbackId)
+            }
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        case "showNotification":
+            let title = (options["title"] as? String) ?? "奶龙方舟"
+            let bodyText = (options["body"] as? String) ?? ""
+            let cid = (options["conversationId"] as? String) ?? ""
+            NotificationHelper.shared.showAlert(title: title, body: bodyText, conversationId: cid)
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        case "getUpdateState":
+            resolveBridge(callbackId: callbackId, data: AppUpdater.shared.getStateDictionary())
+
+        case "checkForUpdate":
+            let silent = (options["silent"] as? Bool) ?? false
+            AppUpdater.shared.checkForUpdate(silent: silent)
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        case "downloadAndInstallUpdate":
+            AppUpdater.shared.openUpdatePage()
+            resolveBridge(callbackId: callbackId, data: [:])
+
+        default:
+            rejectBridge(callbackId: callbackId, message: "UNIMPLEMENTED")
+        }
+    }
+
+    // MARK: - Native Actions
+
+    private func presentQrScanner(completion: @escaping (String?) -> Void) {
+        let scanner = QrScannerViewController()
+        scanner.modalPresentationStyle = .fullScreen
+        scanner.onResult = completion
+        present(scanner, animated: true)
+    }
+
+    private func setSystemBars(light: Bool) {
+        isLightBars = light
+        applyThemeBackground()
+        setNeedsStatusBarAppearanceUpdate()
+    }
+
+    private func applyThemeBackground() {
+        let bg = isLightBars
+            ? UIColor(red: 246/255.0, green: 248/255.0, blue: 252/255.0, alpha: 1.0)
+            : UIColor(red: 11/255.0, green: 14/255.0, blue: 23/255.0, alpha: 1.0)
+        view.backgroundColor = bg
+        view.window?.backgroundColor = bg
+    }
+
+    private func openRemoteWorkbench(url: URL, pin: String, hostName: String) {
+        trustedHost = url.host ?? ""
+        trustedPin = pin
+        connectedHostName = hostName
+        inRemoteWorkbench = true
+        NotificationHelper.shared.activeHostLabel = hostName
+
+        installBridgeUserScripts()
+        webView.load(URLRequest(url: url))
+    }
+
+    private func returnToHostPicker(disconnect: Bool) {
+        if disconnect {
+            socketManager.disconnectAll()
+        }
+        trustedHost = ""
+        trustedPin = ""
+        inRemoteWorkbench = false
+        eventListeners.removeAll()
+        installBridgeUserScripts()
+
+        let query = disconnect ? "pick=1&disconnect=1" : "pick=1"
+        localServer.ensureRunning { [weak self] baseURL in
+            guard let self = self, let baseURL = baseURL else { return }
+            var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            comps?.query = query
+            if let target = comps?.url {
+                self.webView.load(URLRequest(url: target))
+            }
+        }
+    }
+
+    private func dispatchNotificationTap(conversationId: String) {
+        if let listeners = eventListeners["notificationTap"], !listeners.isEmpty {
+            emitPluginEvent(eventName: "notificationTap", data: ["conversationId": conversationId])
+        } else {
+            pendingConversationTapId = conversationId
+        }
+    }
+
+    // MARK: - JS Evaluators
+
+    private func resolveBridge(callbackId: String, data: [String: Any]) {
+        sendFromNative([
+            "callbackId": callbackId,
+            "success": true,
+            "data": data
+        ])
+    }
+
+    private func rejectBridge(callbackId: String, message: String) {
+        sendFromNative([
+            "callbackId": callbackId,
+            "success": false,
+            "error": ["message": message]
+        ])
+    }
+
+    private func emitPluginEvent(eventName: String, data: [String: Any]) {
+        guard let callbacks = eventListeners[eventName], !callbacks.isEmpty else { return }
+        for callbackId in callbacks {
+            sendFromNative([
+                "callbackId": callbackId,
+                "success": true,
+                "save": true,
+                "data": data
+            ])
+        }
+    }
+
+    private func sendFromNative(_ payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let js = "window.Capacitor && window.Capacitor.fromNative && window.Capacitor.fromNative(\(json));"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func pushSafeAreaToWebView() {
+        let top = view.safeAreaInsets.top
+        let bottom = view.safeAreaInsets.bottom
+        let ime = currentImeBottom
+        let js = String(
+            format: "(function(){var r=document.documentElement&&document.documentElement.style;if(!r)return;r.setProperty('--nl-safe-top','%.1fpx');r.setProperty('--nl-safe-bottom','%.1fpx');r.setProperty('--nl-ime-bottom','%.1fpx');})();",
+            top, bottom, ime
+        )
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func pushUpdaterStateToWebView(_ state: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: state),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let js = "(function(s){try{window.__nailongMobileUpdaterState=s;window.dispatchEvent(new CustomEvent('nailong-mobile-updater',{detail:s}));}catch(e){}})(\(json));"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func jsonStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let arr = String(data: data, encoding: .utf8),
+              arr.count >= 2 else {
+            return "\"\""
+        }
+        return String(arr.dropFirst().dropLast())
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if !trustedPin.isEmpty && !trustedHost.isEmpty {
+            let (disposition, credential) = CertificatePinning.evaluate(
+                challenge: challenge,
+                expectedPin: trustedPin,
+                expectedHost: trustedHost
+            )
+            completionHandler(disposition, credential)
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+
+        if let scheme = url.scheme?.lowercased(), scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data" {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            decisionHandler(.cancel)
+            return
+        }
+
+        // Handle fallback redirect /?pick=1 from remote workbench back to local Host Picker
+        if inRemoteWorkbench,
+           let host = url.host, host.lowercased() == trustedHost.lowercased(),
+           url.path == "/",
+           let query = url.query, query.contains("pick=1") {
+            returnToHostPicker(disconnect: query.contains("disconnect=1"))
+            decisionHandler(.cancel)
+            return
+        }
+
+        if navigationAction.targetFrame == nil {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            decisionHandler(.cancel)
+            return
+        }
+
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pushSafeAreaToWebView()
+        pushUpdaterStateToWebView(AppUpdater.shared.getStateDictionary())
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        if nsErr.code == NSURLErrorCancelled { return }
+        if inRemoteWorkbench {
+            let alert = UIAlertController(
+                title: "无法加载电脑工作台",
+                message: error.localizedDescription,
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "重试", style: .default) { [weak self] _ in
+                self?.webView.reload()
+            })
+            alert.addAction(UIAlertAction(title: "切换电脑", style: .cancel) { [weak self] _ in
+                self?.returnToHostPicker(disconnect: false)
+            })
+            present(alert, animated: true)
+        }
+    }
+
+    // MARK: - WKUIDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler() })
+        present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
+        present(alert, animated: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { field in
+            field.text = defaultText
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(alert.textFields?.first?.text) })
+        present(alert, animated: true)
+    }
+}
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
