@@ -42,6 +42,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
+        installBridgeUserScripts()
         pushSafeAreaToWebView()
     }
 
@@ -76,8 +77,8 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
 
         installBridgeUserScripts()
 
-        let wv = WKWebView(frame: view.bounds, configuration: config)
-        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.translatesAutoresizingMaskIntoConstraints = false
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.isOpaque = false
@@ -90,6 +91,12 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         }
 
         view.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
         self.webView = wv
     }
 
@@ -169,11 +176,14 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     // MARK: - Bridge Script Injection
 
     private func installBridgeUserScripts() {
+        guard userContentController != nil else { return }
         userContentController.removeAllUserScripts()
 
         let hostNameJson = jsonStringLiteral(connectedHostName)
         let updateStateJson = AppUpdater.shared.getStateJsonString()
-        let topInset = String(format: "%.1f", view.safeAreaInsets.top)
+        // WKWebView is pinned below view.safeAreaLayoutGuide.topAnchor so the entire web page
+        // sits cleanly under the iOS status bar / Dynamic Island without double top padding.
+        let topInset = "0.0"
         let bottomInset = String(format: "%.1f", view.safeAreaInsets.bottom)
         let imeInset = String(format: "%.1f", currentImeBottom)
 
@@ -514,9 +524,16 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     }
 
     private func applyThemeBackground() {
-        let bg = isLightBars
-            ? UIColor(red: 246/255.0, green: 248/255.0, blue: 252/255.0, alpha: 1.0)
-            : UIColor(red: 11/255.0, green: 14/255.0, blue: 23/255.0, alpha: 1.0)
+        let bg: UIColor
+        if isLightBars {
+            bg = inRemoteWorkbench
+                ? UIColor.white
+                : UIColor(red: 246/255.0, green: 248/255.0, blue: 252/255.0, alpha: 1.0)
+        } else {
+            bg = inRemoteWorkbench
+                ? UIColor(red: 11/255.0, green: 12/255.0, blue: 14/255.0, alpha: 1.0)
+                : UIColor(red: 9/255.0, green: 11/255.0, blue: 16/255.0, alpha: 1.0)
+        }
         view.backgroundColor = bg
         view.window?.backgroundColor = bg
     }
@@ -528,6 +545,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         inRemoteWorkbench = true
         NotificationHelper.shared.activeHostLabel = hostName
 
+        applyThemeBackground()
         installBridgeUserScripts()
         webView.load(URLRequest(url: url))
     }
@@ -540,6 +558,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         trustedPin = ""
         inRemoteWorkbench = false
         eventListeners.removeAll()
+        applyThemeBackground()
         installBridgeUserScripts()
 
         let query = disconnect ? "pick=1&disconnect=1" : "pick=1"
@@ -603,7 +622,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     }
 
     private func pushSafeAreaToWebView() {
-        let top = view.safeAreaInsets.top
+        let top: CGFloat = 0
         let bottom = view.safeAreaInsets.bottom
         let ime = currentImeBottom
         let js = String(
@@ -683,6 +702,10 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         }
 
         decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        pushSafeAreaToWebView()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

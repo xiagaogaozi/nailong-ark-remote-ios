@@ -18,8 +18,8 @@ def main():
     args = parser.parse_args()
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    owner = args.repo.split("/")[0]
-    icon_url = f"https://raw.githubusercontent.com/{args.repo}/main/assets/icon.png"
+    owner, repo_name = args.repo.split("/", 1)
+    icon_url = f"https://{owner}.github.io/{repo_name}/assets/icon.png"
     download_url = f"https://github.com/{args.repo}/releases/download/{args.tag}/{args.ipa_name}"
 
     existing_versions = []

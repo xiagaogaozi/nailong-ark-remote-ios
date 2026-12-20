@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. v1.4.8)'
+        description: 'Release tag (e.g. v1.4.9)'
         required: false
-        default: 'v1.4.8'
+        default: 'v1.4.9'
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
             TAG="${{ github.event.inputs.release_tag }}"
           else
-            TAG="v1.4.8"
+            TAG="v1.4.9"
           fi
           VERSION="${TAG#v}"
           BUILD_NUM=$(echo "$VERSION" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
@@ -114,7 +114,7 @@ jobs:
 
             ### Feather 软件源链接
             ```
-            https://raw.githubusercontent.com/${{ github.repository }}/main/feather-source.json
+            https://xiagaogaozi.github.io/nailong-ark-remote-ios/feather-source.json
             ```
           files: build-ipa/${{ steps.meta.outputs.ipa_name }}
 
@@ -132,7 +132,7 @@ jobs:
             --tag "${{ steps.meta.outputs.tag }}" \
             --ipa-name "${{ steps.meta.outputs.ipa_name }}" \
             --ipa-size "${{ steps.pkg.outputs.ipa_size }}" \
-            --notes "奶龙方舟 iOS 远程控制端 ${{ steps.meta.outputs.tag }}（对齐 Android v1.4.8：原生扫码、自签名证书指纹固定、局域网/隧道连接、完整移动工作台与本地通知）。"
+            --notes "修复 iOS 顶部被原生状态栏/灵动岛遮挡问题：将页面整体锚定至状态栏安全区下方，并匹配深浅色状态栏底色与底部安全区；软件源图标切换至 GitHub Pages。"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
