@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - 'feather-source.json'
-      - 'README.md'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -138,8 +135,8 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git diff --quiet feather-source.json; then
-            git add feather-source.json
-            git commit -m "chore: update feather-source.json for ${{ steps.meta.outputs.tag }}"
+          git add feather-source.json
+          if ! git diff --cached --quiet feather-source.json; then
+            git commit -m "chore: update feather-source.json for ${{ steps.meta.outputs.tag }} [skip ci]"
             git push origin main
           fi
