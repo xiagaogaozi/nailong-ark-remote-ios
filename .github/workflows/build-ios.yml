@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. v2.3.6)'
+        description: 'Release tag (e.g. v2.3.7)'
         required: false
-        default: 'v2.3.6'
+        default: 'v2.3.7'
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
             TAG="${{ github.event.inputs.release_tag }}"
           else
-            TAG="v2.3.6"
+            TAG="v2.3.7"
           fi
           VERSION="${TAG#v}"
           BUILD_NUM=$(echo "$VERSION" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
@@ -113,8 +113,8 @@ jobs:
             奶龙方舟远程控制 iOS 客户端 `${{ steps.meta.outputs.tag }}`（对齐官方 v2.3.6）。
 
             ### 本次更新
-            - 彻底移除顶部原生黑边容器，全 App 实现 Edge-to-Edge 沉浸式渲染，原生时间栏自然融入任意页面与主题背景。
-            - 精准修复工作台顶栏、侧边栏、右侧工作区抽屉及全屏预览的安全区适配，彻底杜绝遮挡与顶栏黑边。
+            - 禁用 WebView 边缘右滑返回手势，彻底避免在工作台内误触滑回切换电脑/扫码界面。
+            - 保留全 App Edge-to-Edge 无黑边沉浸式状态栏融合与安全区适配。
 
             ### Feather 软件源链接
             ```
@@ -136,7 +136,7 @@ jobs:
             --tag "${{ steps.meta.outputs.tag }}" \
             --ipa-name "${{ steps.meta.outputs.ipa_name }}" \
             --ipa-size "${{ steps.pkg.outputs.ipa_size }}" \
-            --notes "同步对齐官方 v2.3.6；彻底移除顶部原生黑边容器，实现全 App Edge-to-Edge 沉浸式渲染，原生状态栏无缝融入所有页面与深浅色/自定义主题背景，并修复工作台顶栏、侧边栏与抽屉安全区适配。"
+            --notes "禁用 WebView 边缘右滑返回手势，避免在工作台内误触滑回切换电脑/扫码界面。"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

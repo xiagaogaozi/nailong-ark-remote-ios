@@ -98,7 +98,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         wv.scrollView.backgroundColor = .clear
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.bounces = false
-        wv.allowsBackForwardNavigationGestures = true
+        wv.allowsBackForwardNavigationGestures = false
         if #available(iOS 16.4, *) {
             wv.isInspectable = false
         }
