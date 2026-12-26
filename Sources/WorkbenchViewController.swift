@@ -12,6 +12,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     private var isLightBars = false
     private var isForeground = true
     private var currentImeBottom: CGFloat = 0
+    private var lastPushedSafeAreaKey: String = ""
 
     private var trustedHost: String = ""
     private var trustedPin: String = ""
@@ -20,6 +21,12 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
 
     private var eventListeners: [String: Set<String>] = [:]
     private var pendingConversationTapId: String?
+
+    private var effectiveTopInset: CGFloat {
+        let top = view.safeAreaInsets.top
+        if top > 0 { return top }
+        return view.window?.windowScene?.statusBarManager?.statusBarFrame.height ?? 0
+    }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
         isLightBars ? .darkContent : .lightContent
@@ -40,10 +47,15 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         localServer.stop()
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        pushSafeAreaToWebViewIfChanged()
+    }
+
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         installBridgeUserScripts()
-        pushSafeAreaToWebView()
+        pushSafeAreaToWebView(force: true)
     }
 
     func handleEnterForeground() {
@@ -54,7 +66,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
                 self.webView.load(URLRequest(url: url))
             }
         }
-        pushSafeAreaToWebView()
+        pushSafeAreaToWebView(force: true)
     }
 
     func handleEnterBackground() {
@@ -85,14 +97,16 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         wv.backgroundColor = .clear
         wv.scrollView.backgroundColor = .clear
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.bounces = false
         wv.allowsBackForwardNavigationGestures = true
         if #available(iOS 16.4, *) {
             wv.isInspectable = false
         }
 
+        // Edge-to-edge full screen: no dedicated top bar container behind the status bar.
         view.addSubview(wv)
         NSLayoutConstraint.activate([
-            wv.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            wv.topAnchor.constraint(equalTo: view.topAnchor),
             wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
@@ -181,26 +195,42 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
 
         let hostNameJson = jsonStringLiteral(connectedHostName)
         let updateStateJson = AppUpdater.shared.getStateJsonString()
-        // WKWebView is pinned below view.safeAreaLayoutGuide.topAnchor so the entire web page
-        // sits cleanly under the iOS status bar / Dynamic Island without double top padding.
-        let topInset = "0.0"
-        let bottomInset = String(format: "%.1f", view.safeAreaInsets.bottom)
-        let imeInset = String(format: "%.1f", currentImeBottom)
+        let topCssValue = cssSafeInsetValue(effectiveTopInset, fallbackEnv: "safe-area-inset-top")
+        let bottomCssValue = cssSafeInsetValue(view.safeAreaInsets.bottom, fallbackEnv: "safe-area-inset-bottom")
+        let imeInset = String(format: "%.1fpx", currentImeBottom)
+        let edgeSafeAreaCssJson = jsonStringLiteral(Self.edgeToEdgeSafeAreaCSS)
 
         let scriptSource = """
         (function() {
           window.__nailongHostName = \(hostNameJson);
           window.__nailongMobileUpdaterState = \(updateStateJson);
+          var edgeCssText = \(edgeSafeAreaCssJson);
+
+          var ensureEdgeStyle = function() {
+            var parent = document.head || document.documentElement;
+            if (!parent) return;
+            var style = document.getElementById('nl-ios-edge-safe-area');
+            if (!style) {
+              style = document.createElement('style');
+              style.id = 'nl-ios-edge-safe-area';
+              style.textContent = edgeCssText;
+              parent.appendChild(style);
+            } else if (parent.lastElementChild !== style) {
+              parent.appendChild(style);
+            }
+          };
 
           var safeStyle = function() {
             if (!document.documentElement) return;
             var r = document.documentElement.style;
-            r.setProperty('--nl-safe-top', '\(topInset)px');
-            r.setProperty('--nl-safe-bottom', '\(bottomInset)px');
-            r.setProperty('--nl-ime-bottom', '\(imeInset)px');
+            r.setProperty('--nl-safe-top', '\(topCssValue)');
+            r.setProperty('--nl-safe-bottom', '\(bottomCssValue)');
+            r.setProperty('--nl-ime-bottom', '\(imeInset)');
+            ensureEdgeStyle();
           };
           safeStyle();
           document.addEventListener('DOMContentLoaded', safeStyle);
+          window.addEventListener('load', safeStyle);
 
           if (!window.Capacitor) {
             window.Capacitor = {};
@@ -621,14 +651,87 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         }
     }
 
-    private func pushSafeAreaToWebView() {
-        let top: CGFloat = 0
+    private static let edgeToEdgeSafeAreaCSS = """
+    html body .ag-shell .ag-topbar,
+    html body .ag-topbar {
+      box-sizing: border-box !important;
+      padding-top: var(--nl-safe-top, env(safe-area-inset-top, 0px)) !important;
+      height: calc(44px + var(--nl-safe-top, env(safe-area-inset-top, 0px))) !important;
+    }
+    html body .ag-shell .ag-sidebar {
+      box-sizing: border-box !important;
+      padding-top: calc(10px + var(--nl-safe-top, env(safe-area-inset-top, 0px))) !important;
+      padding-bottom: calc(12px + var(--nl-safe-bottom, env(safe-area-inset-bottom, 0px))) !important;
+    }
+    @media (max-width: 768px) {
+      html body .right-drawer-col:not(.is-bg-mounted) {
+        box-sizing: border-box !important;
+        border-radius: 0 !important;
+        padding-top: var(--nl-safe-top, env(safe-area-inset-top, 0px)) !important;
+        padding-bottom: var(--nl-safe-bottom, env(safe-area-inset-bottom, 0px)) !important;
+      }
+    }
+    html body .image-lightbox-overlay,
+    html body .mermaid-zoom-overlay,
+    html body .drawer[data-v-96403b56] {
+      box-sizing: border-box !important;
+      padding-top: var(--nl-safe-top, env(safe-area-inset-top, 0px)) !important;
+      padding-bottom: var(--nl-safe-bottom, env(safe-area-inset-bottom, 0px)) !important;
+    }
+    """
+
+    private func cssSafeInsetValue(_ inset: CGFloat, fallbackEnv: String) -> String {
+        if inset > 0 {
+            return String(format: "%.1fpx", inset)
+        }
+        return "env(\(fallbackEnv), 0px)"
+    }
+
+    private func pushSafeAreaToWebViewIfChanged() {
+        let top = effectiveTopInset
         let bottom = view.safeAreaInsets.bottom
         let ime = currentImeBottom
-        let js = String(
-            format: "(function(){var r=document.documentElement&&document.documentElement.style;if(!r)return;r.setProperty('--nl-safe-top','%.1fpx');r.setProperty('--nl-safe-bottom','%.1fpx');r.setProperty('--nl-ime-bottom','%.1fpx');})();",
-            top, bottom, ime
-        )
+        let key = String(format: "%.1f|%.1f|%.1f", top, bottom, ime)
+        guard key != lastPushedSafeAreaKey else { return }
+        pushSafeAreaToWebView(force: true)
+    }
+
+    private func pushSafeAreaToWebView(force: Bool = false) {
+        let top = effectiveTopInset
+        let bottom = view.safeAreaInsets.bottom
+        let ime = currentImeBottom
+        let key = String(format: "%.1f|%.1f|%.1f", top, bottom, ime)
+        if !force && key == lastPushedSafeAreaKey {
+            return
+        }
+        lastPushedSafeAreaKey = key
+
+        let topValue = cssSafeInsetValue(top, fallbackEnv: "safe-area-inset-top")
+        let bottomValue = cssSafeInsetValue(bottom, fallbackEnv: "safe-area-inset-bottom")
+        let imeValue = String(format: "%.1fpx", ime)
+        let cssJson = jsonStringLiteral(Self.edgeToEdgeSafeAreaCSS)
+        let js = """
+        (function(){
+          var r=document.documentElement&&document.documentElement.style;
+          if(r){
+            r.setProperty('--nl-safe-top','\(topValue)');
+            r.setProperty('--nl-safe-bottom','\(bottomValue)');
+            r.setProperty('--nl-ime-bottom','\(imeValue)');
+          }
+          var p=document.head||document.documentElement;
+          if(p){
+            var s=document.getElementById('nl-ios-edge-safe-area');
+            if(!s){
+              s=document.createElement('style');
+              s.id='nl-ios-edge-safe-area';
+              s.textContent=\(cssJson);
+              p.appendChild(s);
+            }else if(p.lastElementChild!==s){
+              p.appendChild(s);
+            }
+          }
+        })();
+        """
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
@@ -705,11 +808,11 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        pushSafeAreaToWebView()
+        pushSafeAreaToWebView(force: true)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        pushSafeAreaToWebView()
+        pushSafeAreaToWebView(force: true)
         pushUpdaterStateToWebView(AppUpdater.shared.getStateDictionary())
     }
 

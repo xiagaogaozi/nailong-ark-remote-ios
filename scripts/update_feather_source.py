@@ -66,7 +66,7 @@ def main():
                 "developerName": owner,
                 "subtitle": "扫码直连你的电脑完整 AI 工作台",
                 "localizedDescription": (
-                    "奶龙方舟移动端远程控制 iOS 客户端（对齐 Android v1.4.8）。\n\n"
+                    "奶龙方舟移动端远程控制 iOS 客户端（对齐官方 v2.3.6）。\n\n"
                     "主要特性：\n"
                     "• 原生相机与相册二维码扫描配对\n"
                     "• 支持局域网/私网自签名 TLS 证书 SHA-256 指纹固定\n"
