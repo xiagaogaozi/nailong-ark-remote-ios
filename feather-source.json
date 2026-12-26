@@ -19,12 +19,21 @@
       "iconURL": "https://xiagaogaozi.github.io/nailong-ark-remote-ios/assets/icon.png",
       "tintColor": "#5B8CFF",
       "category": "utilities",
-      "version": "2.3.6",
-      "versionDate": "2026-12-26T14:27:41Z",
-      "versionDescription": "同步对齐官方 v2.3.6；彻底移除顶部原生黑边容器，实现全 App Edge-to-Edge 沉浸式渲染，原生状态栏无缝融入所有页面与深浅色/自定义主题背景，并修复工作台顶栏、侧边栏与抽屉安全区适配。",
-      "downloadURL": "https://github.com/xiagaogaozi/nailong-ark-remote-ios/releases/download/v2.3.6/ArkRemote-v2.3.6-ios.ipa",
+      "version": "2.3.7",
+      "versionDate": "2026-12-26T14:39:03Z",
+      "versionDescription": "禁用 WebView 边缘右滑返回手势，避免在工作台内误触滑回切换电脑/扫码界面。",
+      "downloadURL": "https://github.com/xiagaogaozi/nailong-ark-remote-ios/releases/download/v2.3.7/ArkRemote-v2.3.7-ios.ipa",
       "size": 4820611,
       "versions": [
+        {
+          "version": "2.3.7",
+          "buildVersion": "20307",
+          "date": "2026-12-26T14:39:03Z",
+          "localizedDescription": "禁用 WebView 边缘右滑返回手势，避免在工作台内误触滑回切换电脑/扫码界面。",
+          "downloadURL": "https://github.com/xiagaogaozi/nailong-ark-remote-ios/releases/download/v2.3.7/ArkRemote-v2.3.7-ios.ipa",
+          "size": 4820611,
+          "minOSVersion": "15.0"
+        },
         {
           "version": "2.3.6",
           "buildVersion": "20306",
