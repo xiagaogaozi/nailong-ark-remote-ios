@@ -12,15 +12,12 @@ final class AppUpdater {
     private var state: [String: Any]
     private var latestReleasePageURL: URL?
 
-    var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.7"
-    }
+    let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.4.4"
 
     private init() {
-        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.7"
         self.state = [
             "phase": "idle",
-            "currentVersion": ver
+            "currentVersion": currentVersion
         ]
     }
 

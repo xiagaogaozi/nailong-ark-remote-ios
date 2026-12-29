@@ -2,11 +2,53 @@ import Foundation
 import UIKit
 import WebKit
 
-final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+private final class ReaderMenuWebView: WKWebView {
+    var onReaderSelectionAction: ((String) -> Void)?
+    var readerSelectionActive: Bool = false {
+        didSet {
+            guard readerSelectionActive != oldValue else { return }
+            if #available(iOS 16.0, *) {
+                UIMenuSystem.context.setNeedsRebuild()
+            } else {
+                UIMenuController.shared.menuItems = readerSelectionActive ? [
+                    UIMenuItem(title: "修改", action: #selector(handleReaderEditMenuAction(_:))),
+                    UIMenuItem(title: "删除", action: #selector(handleReaderDeleteMenuAction(_:)))
+                ] : nil
+                UIMenuController.shared.update()
+            }
+        }
+    }
+
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard #available(iOS 16.0, *), builder.system == .context, readerSelectionActive else { return }
+        let editCmd = UICommand(title: "修改", action: #selector(handleReaderEditMenuAction(_:)))
+        let deleteCmd = UICommand(title: "删除", action: #selector(handleReaderDeleteMenuAction(_:)))
+        let menu = UIMenu(title: "", options: .displayInline, children: [editCmd, deleteCmd])
+        builder.insertChild(menu, atStartOfMenu: builder.menu(for: .standardEdit) == nil ? .root : .standardEdit)
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(handleReaderEditMenuAction(_:)) || action == #selector(handleReaderDeleteMenuAction(_:)) {
+            return readerSelectionActive
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    @objc private func handleReaderEditMenuAction(_ sender: Any?) {
+        onReaderSelectionAction?("edit")
+    }
+
+    @objc private func handleReaderDeleteMenuAction(_ sender: Any?) {
+        onReaderSelectionAction?("delete")
+    }
+}
+
+final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, UIScrollViewDelegate {
     private let localServer = LocalAssetServer()
     private let socketManager = PinnedWebSocketManager()
 
-    private var webView: WKWebView!
+    private var webView: ReaderMenuWebView!
     private var userContentController: WKUserContentController!
 
     private var isLightBars = false
@@ -89,7 +131,10 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
 
         installBridgeUserScripts()
 
-        let wv = WKWebView(frame: .zero, configuration: config)
+        let wv = ReaderMenuWebView(frame: .zero, configuration: config)
+        wv.onReaderSelectionAction = { [weak self] action in
+            self?.webView?.evaluateJavaScript("window.__novelStudioNativeSelectionAction && window.__novelStudioNativeSelectionAction('\(action)')", completionHandler: nil)
+        }
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -98,6 +143,10 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         wv.scrollView.backgroundColor = .clear
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.bounces = false
+        wv.scrollView.minimumZoomScale = 1.0
+        wv.scrollView.maximumZoomScale = 1.0
+        wv.scrollView.delegate = self
+        wv.scrollView.pinchGestureRecognizer?.isEnabled = false
         wv.allowsBackForwardNavigationGestures = false
         if #available(iOS 16.4, *) {
             wv.isInspectable = false
@@ -112,6 +161,14 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
             wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
         self.webView = wv
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { nil }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        if scrollView.zoomScale != 1.0 {
+            scrollView.setZoomScale(1.0, animated: false)
+        }
     }
 
     private func setupBindings() {
@@ -314,6 +371,10 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
           window.nailongMobileHost = {
             isAndroidApp: function() { return true; },
             isIOSApp: function() { return true; },
+            supportsNativeReaderMenu: true,
+            setReaderSelectionActive: function(active) {
+              window.webkit.messageHandlers.mobileHost.postMessage({ action: 'setReaderSelectionActive', active: !!active });
+            },
             getHostName: function() { return window.__nailongHostName || ''; },
             getUpdateState: function() {
               try { return JSON.stringify(window.__nailongMobileUpdaterState || {}); }
@@ -350,6 +411,9 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
 
         let userScript = WKUserScript(source: scriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         userContentController.addUserScript(userScript)
+        if inRemoteWorkbench {
+            userContentController.addUserScript(WKUserScript(source: Self.viewportLockScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
     }
 
     // MARK: - WKScriptMessageHandler
@@ -358,6 +422,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         guard let body = message.body as? [String: Any] else { return }
 
         if message.name == "mobileHost" {
+            if body["action"] as? String == "setReaderSelectionActive", !message.frameInfo.isMainFrame { return }
             handleMobileHostAction(body)
             return
         }
@@ -370,6 +435,8 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     private func handleMobileHostAction(_ body: [String: Any]) {
         guard let action = body["action"] as? String else { return }
         switch action {
+        case "setReaderSelectionActive" where inRemoteWorkbench:
+            webView?.readerSelectionActive = (body["active"] as? Bool) ?? false
         case "setSystemBars":
             let light = (body["light"] as? Bool) ?? false
             setSystemBars(light: light)
@@ -587,6 +654,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         trustedHost = ""
         trustedPin = ""
         inRemoteWorkbench = false
+        webView?.readerSelectionActive = false
         eventListeners.removeAll()
         applyThemeBackground()
         installBridgeUserScripts()
@@ -650,6 +718,70 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
             self?.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
+
+    private static let viewportLockScript = """
+    (() => {
+      if (window.__nlIOSViewportLocked) return;
+      window.__nlIOSViewportLocked = true;
+
+      const viewport = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover';
+      const style = document.createElement('style');
+      style.id = 'nl-ios-viewport';
+      style.textContent = `
+        html, body {
+          position: fixed !important;
+          inset: 0 !important;
+          overflow: hidden !important;
+          touch-action: manipulation;
+          overscroll-behavior: none;
+          -webkit-text-size-adjust: 100%;
+        }
+        @media (pointer: coarse) {
+          input, textarea, select, [contenteditable="true"], html:root[data-theme] .composer-card .input-editor {
+            font-size: max(16px, 1em) !important;
+          }
+        }`;
+
+      // The parser can create the head and its own viewport after document start.
+      const observer = new MutationObserver(lockViewport);
+      function lockViewport() {
+        const head = document.head;
+        if (!head) return;
+        observer.disconnect();
+        const metas = head.querySelectorAll('meta[name="viewport" i]');
+        if (!metas.length) {
+          const meta = document.createElement('meta');
+          meta.name = 'viewport';
+          meta.content = viewport;
+          head.appendChild(meta);
+        }
+        metas.forEach(meta => { if (meta.content !== viewport) meta.content = viewport; });
+        if (style.parentNode !== head) head.appendChild(style);
+        observer.observe(head, { childList: true, subtree: true, attributeFilter: ['name', 'content'] });
+      }
+      if (document.head) lockViewport();
+      else observer.observe(document, { childList: true, subtree: true });
+
+      for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
+        document.addEventListener(type, e => e.preventDefault(), { passive: false });
+      }
+      document.addEventListener('touchmove', e => {
+        if (e.touches && e.touches.length > 1) e.preventDefault();
+      }, { passive: false });
+
+      function pinTop() {
+        if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+        if (document.documentElement?.scrollTop) document.documentElement.scrollTop = 0;
+        if (document.body?.scrollTop) document.body.scrollTop = 0;
+      }
+      window.addEventListener('scroll', pinTop);
+      window.visualViewport?.addEventListener('scroll', pinTop);
+      window.visualViewport?.addEventListener('resize', pinTop);
+      document.addEventListener('focusin', () => [0, 120, 320].forEach(ms => setTimeout(pinTop, ms)), true);
+      document.addEventListener('focusout', () => [60, 260].forEach(ms => setTimeout(pinTop, ms)), true);
+      pinTop();
+    })();
+    """
 
     private static let edgeToEdgeSafeAreaCSS = """
     html body .ag-shell .ag-topbar,
@@ -808,6 +940,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        self.webView?.readerSelectionActive = false
         pushSafeAreaToWebView(force: true)
     }
 
