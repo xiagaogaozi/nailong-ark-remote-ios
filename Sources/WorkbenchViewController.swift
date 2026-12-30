@@ -78,6 +78,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     private var isForeground = true
     private var currentImeBottom: CGFloat = 0
     private var lastPushedSafeAreaKey: String = ""
+    private var isClampingRootScrollOffset = false
 
     private var trustedHost: String = ""
     private var trustedPin: String = ""
@@ -201,6 +202,25 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         if scrollView.zoomScale != 1.0 {
             scrollView.setZoomScale(1.0, animated: false)
         }
+    }
+
+    private static func clampedRootContentOffset(_ offset: CGPoint) -> CGPoint? {
+        guard offset.y < 0 else { return nil }
+        return CGPoint(x: offset.x, y: 0)
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === webView?.scrollView,
+              isIPhoneRemoteWorkbench,
+              !isClampingRootScrollOffset else {
+            return
+        }
+        guard let clamped = Self.clampedRootContentOffset(scrollView.contentOffset) else {
+            return
+        }
+        isClampingRootScrollOffset = true
+        defer { isClampingRootScrollOffset = false }
+        scrollView.setContentOffset(clamped, animated: false)
     }
 
     private func setupBindings() {
@@ -444,7 +464,8 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         let userScript = WKUserScript(source: scriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         userContentController.addUserScript(userScript)
         if inRemoteWorkbench {
-            userContentController.addUserScript(WKUserScript(source: Self.viewportLockScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            let viewportScript = Self.makeViewportLockScript(includeFocusPinTimers: !isIPhoneRemoteWorkbench)
+            userContentController.addUserScript(WKUserScript(source: viewportScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             if isIPhoneRemoteWorkbench {
                 userContentController.addUserScript(WKUserScript(source: Self.chatComposerBridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             }
@@ -760,7 +781,11 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         }
     }
 
-    private static let viewportLockScript = """
+    private static func makeViewportLockScript(includeFocusPinTimers: Bool) -> String {
+        let focusPinTimers = includeFocusPinTimers
+            ? "  document.addEventListener('focusin', () => [0, 120, 320].forEach(ms => setTimeout(pinTop, ms)), true);\n  document.addEventListener('focusout', () => [60, 260].forEach(ms => setTimeout(pinTop, ms)), true);"
+            : ""
+        return """
     (() => {
       if (window.__nlIOSViewportLocked) return;
       window.__nlIOSViewportLocked = true;
@@ -818,11 +843,11 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
       window.addEventListener('scroll', pinTop);
       window.visualViewport?.addEventListener('scroll', pinTop);
       window.visualViewport?.addEventListener('resize', pinTop);
-      document.addEventListener('focusin', () => [0, 120, 320].forEach(ms => setTimeout(pinTop, ms)), true);
-      document.addEventListener('focusout', () => [60, 260].forEach(ms => setTimeout(pinTop, ms)), true);
+    \(focusPinTimers)
       pinTop();
     })();
     """
+    }
 
     private static let chatComposerBridgeScript = """
     (() => {
