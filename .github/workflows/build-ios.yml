@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. v2.4.4)'
+        description: 'Release tag (e.g. v2.4.8)'
         required: false
-        default: 'v2.4.4'
+        default: 'v2.4.8'
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
             TAG="${{ github.event.inputs.release_tag }}"
           else
-            TAG="v2.4.4"
+            TAG="v2.4.8"
           fi
           VERSION="${TAG#v}"
           BUILD_NUM=$(echo "$VERSION" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
@@ -110,11 +110,12 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: 方舟 Remote iOS ${{ steps.meta.outputs.tag }}
           body: |
-            奶龙方舟远程控制 iOS 客户端 `${{ steps.meta.outputs.tag }}`（对齐官方 v2.4.4）。
+            奶龙方舟远程控制 iOS 客户端 `${{ steps.meta.outputs.tag }}`（对齐官方 v2.4.8）。
 
             ### 本次更新
-            - 将移动端防缩放与视口锁死补丁迁入 iOS 原生壳，避免双指缩放、输入聚焦放大和键盘引起的页面偏移。
-            - 配合新版小说工坊，选中阅读正文时，系统原生菜单新增「修改 / 删除」，保留拷贝等系统操作。
+            - 在 iPhone 远程工作台中，聊天输入框聚焦时隐藏原生键盘附件栏，点击消息区空白处可收起键盘。
+            - iPhone 远程工作台仅将根视图的垂直负滚动偏移归零，移除与键盘动画冲突的聚焦和失焦定时回顶，缓解键盘弹出时页面下移、顶部露黑的问题。
+            - 保留原生防缩放与视口锁死机制，以及小说工坊原生选区菜单中的「修改」「删除」和系统拷贝等操作。
 
             ### Feather 软件源链接
             ```
@@ -136,7 +137,7 @@ jobs:
             --tag "${{ steps.meta.outputs.tag }}" \
             --ipa-name "${{ steps.meta.outputs.ipa_name }}" \
             --ipa-size "${{ steps.pkg.outputs.ipa_size }}" \
-            --notes "对齐官方 v2.4.4；将移动端防缩放与视口锁死补丁迁入 iOS 原生壳；阅读器原生选区菜单支持「修改 / 删除」。"
+            --notes "对齐官方 v2.4.8；iPhone 远程工作台聊天输入框聚焦时隐藏原生键盘附件栏，点击消息区空白处可收起键盘；仅将 iPhone 工作台根视图的垂直负滚动偏移归零，移除聚焦和失焦时冲突的定时回顶，缓解键盘弹出时页面下移、顶部露黑的问题；保留原生防缩放、视口锁死与小说工坊原生选区菜单。"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

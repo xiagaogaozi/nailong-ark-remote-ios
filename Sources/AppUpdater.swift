@@ -12,7 +12,7 @@ final class AppUpdater {
     private var state: [String: Any]
     private var latestReleasePageURL: URL?
 
-    let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.4.4"
+    let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.4.8"
 
     private init() {
         self.state = [
