@@ -4,6 +4,12 @@ import WebKit
 
 private final class ReaderMenuWebView: WKWebView {
     var onReaderSelectionAction: ((String) -> Void)?
+    var suppressFormAccessoryBar: Bool = false {
+        didSet {
+            guard suppressFormAccessoryBar != oldValue else { return }
+            reloadInputViews()
+        }
+    }
     var readerSelectionActive: Bool = false {
         didSet {
             guard readerSelectionActive != oldValue else { return }
@@ -17,6 +23,13 @@ private final class ReaderMenuWebView: WKWebView {
                 UIMenuController.shared.update()
             }
         }
+    }
+
+    override var inputAccessoryView: UIView? {
+        if suppressFormAccessoryBar {
+            return nil
+        }
+        return super.inputAccessoryView
     }
 
     override func buildMenu(with builder: UIMenuBuilder) {
@@ -59,7 +72,15 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     private var trustedHost: String = ""
     private var trustedPin: String = ""
     private var connectedHostName: String = ""
-    private var inRemoteWorkbench = false
+    private var inRemoteWorkbench = false {
+        didSet {
+            webView?.suppressFormAccessoryBar = shouldSuppressFormAccessoryBar
+        }
+    }
+
+    private var shouldSuppressFormAccessoryBar: Bool {
+        inRemoteWorkbench && UIDevice.current.userInterfaceIdiom == .phone
+    }
 
     private var eventListeners: [String: Set<String>] = [:]
     private var pendingConversationTapId: String?
@@ -132,6 +153,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         installBridgeUserScripts()
 
         let wv = ReaderMenuWebView(frame: .zero, configuration: config)
+        wv.suppressFormAccessoryBar = shouldSuppressFormAccessoryBar
         wv.onReaderSelectionAction = { [weak self] action in
             self?.webView?.evaluateJavaScript("window.__novelStudioNativeSelectionAction && window.__novelStudioNativeSelectionAction('\(action)')", completionHandler: nil)
         }
@@ -413,6 +435,9 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         userContentController.addUserScript(userScript)
         if inRemoteWorkbench {
             userContentController.addUserScript(WKUserScript(source: Self.viewportLockScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            if shouldSuppressFormAccessoryBar {
+                userContentController.addUserScript(WKUserScript(source: Self.tapOutsideDismissKeyboardScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            }
         }
     }
 
@@ -780,6 +805,78 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
       document.addEventListener('focusin', () => [0, 120, 320].forEach(ms => setTimeout(pinTop, ms)), true);
       document.addEventListener('focusout', () => [60, 260].forEach(ms => setTimeout(pinTop, ms)), true);
       pinTop();
+    })();
+    """
+
+    private static let tapOutsideDismissKeyboardScript = """
+    (() => {
+      if (window.__nlIOSDismissKeyboardInstalled) return;
+      window.__nlIOSDismissKeyboardInstalled = true;
+
+      let startX = 0;
+      let startY = 0;
+      let tracking = false;
+
+      function isEditable(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.isContentEditable) return true;
+        const tag = el.tagName;
+        if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
+        if (tag === 'INPUT') {
+          const type = (el.type || 'text').toLowerCase();
+          return !el.disabled && !el.readOnly && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'range', 'color', 'hidden'].includes(type);
+        }
+        return false;
+      }
+
+      function isInteractiveTarget(target) {
+        if (!target || typeof target.closest !== 'function') return false;
+        return Boolean(target.closest(
+          '.input-area, .composer-card, input, textarea, select, [contenteditable="true"], [contenteditable=""], button, a, label, summary, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [role="slider"]'
+        ));
+      }
+
+      document.addEventListener('touchstart', (e) => {
+        if (!e.touches || e.touches.length !== 1) {
+          tracking = false;
+          return;
+        }
+        if (!isEditable(document.activeElement)) {
+          tracking = false;
+          return;
+        }
+        const t = e.touches[0];
+        startX = t.clientX;
+        startY = t.clientY;
+        tracking = true;
+      }, { passive: true, capture: true });
+
+      document.addEventListener('touchmove', (e) => {
+        if (!tracking || !e.touches || e.touches.length !== 1) {
+          tracking = false;
+          return;
+        }
+        const t = e.touches[0];
+        if (Math.abs(t.clientX - startX) > 10 || Math.abs(t.clientY - startY) > 10) {
+          tracking = false;
+        }
+      }, { passive: true, capture: true });
+
+      document.addEventListener('touchcancel', () => {
+        tracking = false;
+      }, { passive: true, capture: true });
+
+      document.addEventListener('touchend', (e) => {
+        if (!tracking) return;
+        tracking = false;
+        const active = document.activeElement;
+        if (!isEditable(active)) return;
+        const target = e.target && e.target.nodeType === 1 ? e.target : e.target && e.target.parentElement;
+        if (!target || active.contains(target) || isInteractiveTarget(target)) return;
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed) return;
+        active.blur();
+      }, { passive: true, capture: true });
     })();
     """
 
