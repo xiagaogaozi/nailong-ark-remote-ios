@@ -67,13 +67,12 @@ private final class ReaderMenuWebView: WKWebView {
     }
 }
 
-final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, UIScrollViewDelegate {
     private let localServer = LocalAssetServer()
     private let socketManager = PinnedWebSocketManager()
 
     private var webView: ReaderMenuWebView!
     private var userContentController: WKUserContentController!
-    private var messageAreaDismissTap: UITapGestureRecognizer?
 
     private var isLightBars = false
     private var isForeground = true
@@ -193,41 +192,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
             wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
-        let dismissTap = UITapGestureRecognizer(target: self, action: #selector(handleMessageAreaDismissTap(_:)))
-        dismissTap.cancelsTouchesInView = false
-        dismissTap.delaysTouchesBegan = false
-        dismissTap.delaysTouchesEnded = false
-        dismissTap.delegate = self
-        wv.addGestureRecognizer(dismissTap)
-        self.messageAreaDismissTap = dismissTap
         self.webView = wv
-    }
-
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === messageAreaDismissTap {
-            return isIPhoneRemoteWorkbench && (webView?.suppressFormAccessoryBar ?? false)
-        }
-        return true
-    }
-
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        gestureRecognizer === messageAreaDismissTap
-    }
-
-    @objc private func handleMessageAreaDismissTap(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended,
-              isIPhoneRemoteWorkbench,
-              webView?.suppressFormAccessoryBar == true,
-              let wv = webView else {
-            return
-        }
-        let point = recognizer.location(in: wv)
-        guard point.x.isFinite, point.y.isFinite else { return }
-        let js = "window.__nlIOSDismissChatComposerAt && window.__nlIOSDismissChatComposerAt(\(point.x), \(point.y));"
-        wv.evaluateJavaScript(js, completionHandler: nil)
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { nil }
@@ -877,20 +842,6 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         return Boolean(editor && editor.isContentEditable && !editor.classList.contains('disabled'));
       }
 
-      function isOtherFormControl(node) {
-        const el = asElement(node);
-        if (!el || !el.closest || isChatComposer(el)) return false;
-        const ctrl = el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]');
-        if (!ctrl || ctrl.disabled || ctrl.readOnly) return false;
-        if (ctrl.tagName === 'INPUT') {
-          const type = (ctrl.type || 'text').toLowerCase();
-          if (['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'range', 'color', 'hidden'].includes(type)) {
-            return false;
-          }
-        }
-        return true;
-      }
-
       function syncChatComposer(active) {
         const next = Boolean(active);
         if (next === lastSent) return;
@@ -903,18 +854,6 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         } catch (e) {}
       }
 
-      document.addEventListener('touchstart', (e) => {
-        if (isChatComposer(e.target)) {
-          syncChatComposer(true);
-        } else if (isOtherFormControl(e.target)) {
-          syncChatComposer(false);
-        }
-      }, { passive: true, capture: true });
-
-      document.addEventListener('touchcancel', () => {
-        syncChatComposer(isChatComposer(document.activeElement));
-      }, { passive: true, capture: true });
-
       document.addEventListener('focusin', (e) => {
         syncChatComposer(isChatComposer(document.activeElement) || isChatComposer(e.target));
       }, true);
@@ -925,26 +864,25 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
 
       window.addEventListener('pagehide', () => syncChatComposer(false));
 
-      window.__nlIOSDismissChatComposerAt = (x, y) => {
+      document.addEventListener('click', (e) => {
         const active = document.activeElement;
-        if (!isChatComposer(active)) return false;
+        if (!isChatComposer(active)) return;
         const sel = window.getSelection ? window.getSelection() : null;
-        if (sel && !sel.isCollapsed) return false;
-        const target = asElement(document.elementFromPoint ? document.elementFromPoint(x, y) : null);
-        if (!target || active.contains(target)) return false;
+        if (sel && !sel.isCollapsed) return;
+        const target = asElement(e.target);
+        if (!target || active.contains(target)) return;
         const inMessageArea = Boolean(
           target.closest('.message-list, .message-scroll-area, .messages-container') ||
           (target.closest('.chat-view') && !target.closest('.input-area, .composer-card, .chat-header, .ag-topbar'))
         );
-        if (!inMessageArea) return false;
+        if (!inMessageArea) return;
         if (target.closest(
           '.input-area, .composer-card, [role="dialog"], .modal, .drawer, .popover, .dropdown, button, a, input, textarea, select, label, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="slider"], img, video, audio'
         )) {
-          return false;
+          return;
         }
         active.blur();
-        return true;
-      };
+      }, true);
     })();
     """
 
