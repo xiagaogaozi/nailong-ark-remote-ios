@@ -4,6 +4,12 @@ import WebKit
 
 private final class ReaderMenuWebView: WKWebView {
     var onReaderSelectionAction: ((String) -> Void)?
+    var suppressFormAccessoryBar: Bool = false {
+        didSet {
+            guard suppressFormAccessoryBar != oldValue else { return }
+            Self.activeFirstResponder(in: self)?.reloadInputViews()
+        }
+    }
     var readerSelectionActive: Bool = false {
         didSet {
             guard readerSelectionActive != oldValue else { return }
@@ -17,6 +23,23 @@ private final class ReaderMenuWebView: WKWebView {
                 UIMenuController.shared.update()
             }
         }
+    }
+
+    override var inputAccessoryView: UIView? {
+        if suppressFormAccessoryBar {
+            return nil
+        }
+        return super.inputAccessoryView
+    }
+
+    private static func activeFirstResponder(in view: UIView) -> UIResponder? {
+        if view.isFirstResponder { return view }
+        for subview in view.subviews {
+            if let responder = activeFirstResponder(in: subview) {
+                return responder
+            }
+        }
+        return nil
     }
 
     override func buildMenu(with builder: UIMenuBuilder) {
@@ -55,11 +78,20 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
     private var isForeground = true
     private var currentImeBottom: CGFloat = 0
     private var lastPushedSafeAreaKey: String = ""
+    private var isClampingRootScrollOffset = false
 
     private var trustedHost: String = ""
     private var trustedPin: String = ""
     private var connectedHostName: String = ""
-    private var inRemoteWorkbench = false
+    private var inRemoteWorkbench = false {
+        didSet {
+            webView?.suppressFormAccessoryBar = false
+        }
+    }
+
+    private var isIPhoneRemoteWorkbench: Bool {
+        inRemoteWorkbench && UIDevice.current.userInterfaceIdiom == .phone
+    }
 
     private var eventListeners: [String: Set<String>] = [:]
     private var pendingConversationTapId: String?
@@ -132,6 +164,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         installBridgeUserScripts()
 
         let wv = ReaderMenuWebView(frame: .zero, configuration: config)
+        wv.suppressFormAccessoryBar = false
         wv.onReaderSelectionAction = { [weak self] action in
             self?.webView?.evaluateJavaScript("window.__novelStudioNativeSelectionAction && window.__novelStudioNativeSelectionAction('\(action)')", completionHandler: nil)
         }
@@ -169,6 +202,25 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         if scrollView.zoomScale != 1.0 {
             scrollView.setZoomScale(1.0, animated: false)
         }
+    }
+
+    private static func clampedRootContentOffset(_ offset: CGPoint) -> CGPoint? {
+        guard offset.y < 0 else { return nil }
+        return CGPoint(x: offset.x, y: 0)
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === webView?.scrollView,
+              isIPhoneRemoteWorkbench,
+              !isClampingRootScrollOffset else {
+            return
+        }
+        guard let clamped = Self.clampedRootContentOffset(scrollView.contentOffset) else {
+            return
+        }
+        isClampingRootScrollOffset = true
+        defer { isClampingRootScrollOffset = false }
+        scrollView.setContentOffset(clamped, animated: false)
     }
 
     private func setupBindings() {
@@ -412,7 +464,11 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         let userScript = WKUserScript(source: scriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         userContentController.addUserScript(userScript)
         if inRemoteWorkbench {
-            userContentController.addUserScript(WKUserScript(source: Self.viewportLockScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            let viewportScript = Self.makeViewportLockScript(includeFocusPinTimers: !isIPhoneRemoteWorkbench)
+            userContentController.addUserScript(WKUserScript(source: viewportScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            if isIPhoneRemoteWorkbench {
+                userContentController.addUserScript(WKUserScript(source: Self.chatComposerBridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            }
         }
     }
 
@@ -422,7 +478,11 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         guard let body = message.body as? [String: Any] else { return }
 
         if message.name == "mobileHost" {
-            if body["action"] as? String == "setReaderSelectionActive", !message.frameInfo.isMainFrame { return }
+            let action = body["action"] as? String
+            if (action == "setReaderSelectionActive" || action == "setChatComposerActive"),
+               !message.frameInfo.isMainFrame {
+                return
+            }
             handleMobileHostAction(body)
             return
         }
@@ -437,6 +497,8 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         switch action {
         case "setReaderSelectionActive" where inRemoteWorkbench:
             webView?.readerSelectionActive = (body["active"] as? Bool) ?? false
+        case "setChatComposerActive" where isIPhoneRemoteWorkbench:
+            webView?.suppressFormAccessoryBar = (body["active"] as? Bool) ?? false
         case "setSystemBars":
             let light = (body["light"] as? Bool) ?? false
             setSystemBars(light: light)
@@ -719,7 +781,11 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
         }
     }
 
-    private static let viewportLockScript = """
+    private static func makeViewportLockScript(includeFocusPinTimers: Bool) -> String {
+        let focusPinTimers = includeFocusPinTimers
+            ? "  document.addEventListener('focusin', () => [0, 120, 320].forEach(ms => setTimeout(pinTop, ms)), true);\n  document.addEventListener('focusout', () => [60, 260].forEach(ms => setTimeout(pinTop, ms)), true);"
+            : ""
+        return """
     (() => {
       if (window.__nlIOSViewportLocked) return;
       window.__nlIOSViewportLocked = true;
@@ -777,9 +843,71 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
       window.addEventListener('scroll', pinTop);
       window.visualViewport?.addEventListener('scroll', pinTop);
       window.visualViewport?.addEventListener('resize', pinTop);
-      document.addEventListener('focusin', () => [0, 120, 320].forEach(ms => setTimeout(pinTop, ms)), true);
-      document.addEventListener('focusout', () => [60, 260].forEach(ms => setTimeout(pinTop, ms)), true);
+    \(focusPinTimers)
       pinTop();
+    })();
+    """
+    }
+
+    private static let chatComposerBridgeScript = """
+    (() => {
+      if (window.__nlIOSChatComposerBridgeInstalled) return;
+      window.__nlIOSChatComposerBridgeInstalled = true;
+
+      let lastSent = false;
+
+      function asElement(node) {
+        if (!node) return null;
+        return node.nodeType === 1 ? node : node.parentElement || null;
+      }
+
+      function isChatComposer(node) {
+        const el = asElement(node);
+        const editor = el && el.closest ? el.closest('.composer-card .input-editor') : null;
+        return Boolean(editor && editor.isContentEditable && !editor.classList.contains('disabled'));
+      }
+
+      function syncChatComposer(active) {
+        const next = Boolean(active);
+        if (next === lastSent) return;
+        lastSent = next;
+        try {
+          window.webkit.messageHandlers.mobileHost.postMessage({
+            action: 'setChatComposerActive',
+            active: next
+          });
+        } catch (e) {}
+      }
+
+      document.addEventListener('focusin', (e) => {
+        syncChatComposer(isChatComposer(document.activeElement) || isChatComposer(e.target));
+      }, true);
+
+      document.addEventListener('focusout', (e) => {
+        syncChatComposer(isChatComposer(e.relatedTarget));
+      }, true);
+
+      window.addEventListener('pagehide', () => syncChatComposer(false));
+
+      document.addEventListener('click', (e) => {
+        const active = document.activeElement;
+        if (!isChatComposer(active)) return;
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed) return;
+        const target = asElement(e.target);
+        if (!target || active.contains(target)) return;
+        const inMessageArea = Boolean(
+          target.closest('.message-list, .message-scroll-area, .messages-container') ||
+          (target.closest('.chat-view') && !target.closest('.input-area, .composer-card, .chat-header, .ag-topbar'))
+        );
+        if (!inMessageArea) return;
+        if (target.closest(
+          '.input-area, .composer-card, [role="dialog"], .modal, .drawer, .popover, .dropdown, button, a, input, textarea, select, label, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="slider"], img, video, audio'
+        )) {
+          return;
+        }
+        active.blur();
+      }, true);
     })();
     """
 
@@ -941,6 +1069,7 @@ final class WorkbenchViewController: UIViewController, WKScriptMessageHandler, W
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         self.webView?.readerSelectionActive = false
+        self.webView?.suppressFormAccessoryBar = false
         pushSafeAreaToWebView(force: true)
     }
 
